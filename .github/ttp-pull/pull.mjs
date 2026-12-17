@@ -1,12 +1,11 @@
 // Pulls newly published TimeToPost AutoSEO posts into this static site.
 // Each new post becomes /<slug>/index.html, rendered inside an existing page's
-// layout, and is appended to sitemap.xml. The Pages artifact can also refresh
-// one allowlisted page in place.
+// layout, and is appended to sitemap.xml. Static pages always win.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const ARTIFACT_MODE = process.env.TTP_PAGES_ARTIFACT === '1';
-const REFRESH_SLUG = 'how-to-find-out-who-owns-a-brand-2026';
 const TOKEN = process.env.TTP_PUBLIC_TOKEN;
 if (ARTIFACT_MODE && !TOKEN?.trim()) throw new Error('TTP_PUBLIC_TOKEN is required to build the Pages artifact');
 if (!TOKEN) { console.log('TTP_PUBLIC_TOKEN not set; nothing to do.'); process.exit(0); }
@@ -45,20 +44,13 @@ async function get(url) {
   return r.json().catch(() => { throw new Error('Published feed response is not valid JSON'); });
 }
 
-function isPastPublication(value) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:$|T)/.test(value)) return false;
-  if (!(Date.parse(value) < Date.now())) return false;
-  // Date.parse can roll an invalid calendar day into the following month.
-  const day = value.slice(0, 10);
-  return new Date(day).toISOString().slice(0, 10) === day;
-}
-
-function canRefresh(post, slug) {
-  return post?.slug === slug && isPastPublication(post.publishedAt) &&
-    (post.status == null || ['publish', 'published'].includes(post.status)) &&
-    typeof post.title === 'string' && scrub(post.title).trim() &&
-    typeof post.bodyHtml === 'string' && scrub(post.bodyHtml).trim() &&
-    [post.excerpt, post.coverImageUrl, post.coverImageAlt].every(value => value == null || typeof value === 'string');
+// Pin the deployed guide in the source tree. Refuse an altered or missing
+// copy before generating a Pages artifact, even if the feed still lists it.
+const pinnedSlug = 'how-to-find-out-who-owns-a-brand-2026';
+const pinnedHash = 'a89746a6d20298b539bb08b5eb054bf917f293d908d38644e013c803f4e572be';
+const pinnedFile = path.join(ROOT, pinnedSlug, 'index.html');
+if (!fs.existsSync(pinnedFile) || createHash('sha256').update(fs.readFileSync(pinnedFile)).digest('hex') !== pinnedHash) {
+  throw new Error(`Pinned guide is missing or changed: ${pinnedSlug}`);
 }
 
 function render(tpl, post) {
@@ -104,25 +96,18 @@ function render(tpl, post) {
   return h;
 }
 
-function updateSitemap(slug, date, refresh) {
+function updateSitemap(slug, date) {
   const f = path.join(ROOT, 'sitemap.xml');
   if (!fs.existsSync(f)) return;
   const loc = `<loc>${SITE}/${slug}/</loc>`;
-  let x = fs.readFileSync(f, 'utf8');
-  if (x.includes(loc)) {
-    if (!refresh) return;
-    x = x.replace(/<url>[\s\S]*?<\/url>/g, entry =>
-      entry.includes(loc) ? entry.replace(/<lastmod>[^<]*<\/lastmod>/, `<lastmod>${date}</lastmod>`) : entry);
-  } else {
-    x = x.replace(/<\/urlset>/, `<url>${loc}<lastmod>${date}</lastmod><changefreq>monthly</changefreq></url>\n</urlset>`);
-  }
-  fs.writeFileSync(f, x);
+  const x = fs.readFileSync(f, 'utf8');
+  if (x.includes(loc)) return;
+  fs.writeFileSync(f, x.replace(/<\/urlset>/, `<url>${loc}<lastmod>${date}</lastmod><changefreq>monthly</changefreq></url>\n</urlset>`));
 }
 
 const tpl = pickTemplate();
 const SITE_NAME = process.env.SITE_NAME || (tpl.match(/property="og:site_name"\s+content="([^"]+)"/i) || [])[1] || domain;
 const added = [];
-let refreshed = false;
 for (let offset = 0; ; offset += 50) {
   const list = await get(`${API}/api/autoseo/public/${TOKEN}/posts?limit=50&offset=${offset}`);
   if (ARTIFACT_MODE && !Array.isArray(list?.posts)) throw new Error('Published feed response is missing a posts array');
@@ -131,31 +116,21 @@ for (let offset = 0; ; offset += 50) {
     const slug = String(s.slug || '').toLowerCase();
     if (!/^[a-z0-9][a-z0-9-]{0,150}$/.test(slug)) continue;
     const dir = path.join(ROOT, slug);
-    const exists = fs.existsSync(dir);
-    const refresh = ARTIFACT_MODE && exists && s.slug === REFRESH_SLUG && !refreshed;
-    if (exists && !refresh) continue;
+    if (fs.existsSync(dir)) continue;
     const detailUrl = `${API}/api/autoseo/public/${TOKEN}/posts/${encodeURIComponent(slug)}`;
-    const detail = refresh ? await get(detailUrl).catch(() => null) : await get(detailUrl);
+    const detail = await get(detailUrl);
     const { post } = ARTIFACT_MODE ? (detail ?? {}) : detail;
-    if (refresh && !canRefresh(post, slug)) continue;
     if (ARTIFACT_MODE && (typeof post?.bodyHtml !== 'string' || !post.bodyHtml.trim())) {
       throw new Error('Published post response is missing bodyHtml');
     }
     if (!post?.bodyHtml) continue;
-    let html;
-    try {
-      html = render(tpl, { ...post, slug });
-    } catch (error) {
-      if (refresh) continue;
-      throw error;
-    }
-    if (!exists) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'index.html'), html);
-    updateSitemap(slug, (post.publishedAt ? new Date(post.publishedAt) : new Date()).toISOString().slice(0, 10), refresh);
-    if (refresh) refreshed = true;
-    else added.push(slug);
+    const html = render(tpl, { ...post, slug });
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'index.html'), html, { flag: 'wx' });
+    updateSitemap(slug, (post.publishedAt ? new Date(post.publishedAt) : new Date()).toISOString().slice(0, 10));
+    added.push(slug);
   }
   if (posts.length < 50) break;
 }
-if (ARTIFACT_MODE) console.log(`Rendered ${added.length} new posts${refreshed ? ' and refreshed the canonical page' : ''}.`);
+if (ARTIFACT_MODE) console.log(`Rendered ${added.length} new posts.`);
 else console.log(added.length ? `Added: ${added.join(', ')}` : 'No new posts.');

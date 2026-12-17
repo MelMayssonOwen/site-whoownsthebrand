@@ -7,45 +7,38 @@ import test from 'node:test';
 
 const slug = 'how-to-find-out-who-owns-a-brand-2026';
 const existingSlug = 'existing-fixture';
-const site = 'https://site.example';
+const newSlug = 'new-fixture';
+const site = 'https://whoownsthebrand.com';
 const token = 'fixture-public-token';
 const api = 'https://feed.example';
-const canonical = `${site}/${slug}/`;
+const canonical = `${site}/${newSlug}/`;
+const pinnedUrl = `${site}/${slug}/`;
 const pull = new URL('./pull.mjs', import.meta.url).href;
-const fallback = Buffer.from(`<!doctype html>
-<head>
-<title>Fallback</title>
-<meta name="description" content="Fallback">
-<link rel="canonical" href="${canonical}">
-<meta property="og:type" content="article">
-<meta property="og:title" content="Fallback">
-<meta property="og:description" content="Fallback">
-<meta property="og:url" content="${canonical}">
-<script type="application/ld+json">{"headline":"Fallback"}</script>
-</head>
-<main class="wrap">Fallback</main>\n`);
+const pinnedPage = fs.readFileSync(new URL(`../../${slug}/index.html`, import.meta.url));
 const existingPage = Buffer.from('<title>Fixture</title>\r\n<main>Fixture π</main>\r\n');
 const otherEntry = `<url><loc>${site}/${existingSlug}/</loc><lastmod>2020-01-01</lastmod></url>`;
-const sitemap = `<urlset>\n<url><loc>${canonical}</loc><lastmod>2020-01-01</lastmod></url>\n${otherEntry}\n</urlset>\n`;
+const sitemap = `<urlset>\n<url><loc>${pinnedUrl}</loc><lastmod>2026-12-12</lastmod></url>\n${otherEntry}\n</urlset>\n`;
 const post = {
-  slug,
+  slug: newSlug,
   title: 'Fixture $10 & $&',
   excerpt: 'Fixture $20',
-  bodyHtml: `<p><a href="https://timetopost.co/hosted/${token}/${slug}/">Fixture link</a></p>`,
+  bodyHtml: `<p><a href="https://timetopost.co/hosted/${token}/${newSlug}/">Fixture link</a></p>`,
   publishedAt: '2021-02-03T04:05:06.000Z',
 };
 
 function runPull(t, {
   artifact = '1',
+  guide = pinnedPage,
   posts = [{ slug, url: 'https://unused.example/' }, { slug: existingSlug }],
   details = {},
   feed = { json: { posts } },
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ttp-pull-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(root, 'CNAME'), 'site.example\n');
+  fs.writeFileSync(path.join(root, 'CNAME'), 'whoownsthebrand.com\n');
   fs.writeFileSync(path.join(root, 'sitemap.xml'), sitemap);
-  for (const [dir, html] of [[slug, fallback], [existingSlug, existingPage]]) {
+  for (const [dir, html] of [[slug, guide], [existingSlug, existingPage]]) {
+    if (html === null) continue;
     fs.mkdirSync(path.join(root, dir));
     fs.writeFileSync(path.join(root, dir, 'index.html'), html);
   }
@@ -77,24 +70,30 @@ function runPull(t, {
   assert.doesNotMatch(result.stdout + result.stderr, /fixture-public-token/);
   return {
     result,
-    page: fs.readFileSync(path.join(root, slug, 'index.html')),
+    page: guide === null ? null : fs.readFileSync(path.join(root, slug, 'index.html')),
+    addedPage: fs.existsSync(path.join(root, newSlug, 'index.html'))
+      ? fs.readFileSync(path.join(root, newSlug, 'index.html'), 'utf8') : null,
     otherPage: fs.readFileSync(path.join(root, existingSlug, 'index.html')),
     sitemap: fs.readFileSync(path.join(root, 'sitemap.xml'), 'utf8'),
     dirs: fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name).sort(),
   };
 }
 
-test('refreshes the listed canonical page in the artifact at its existing URL', (t) => {
-  const output = runPull(t, { details: { [slug]: { json: { post } } } });
+test('publishes a new article without even requesting the pinned guide or another static article', (t) => {
+  const output = runPull(t, {
+    posts: [{ slug }, { slug: existingSlug }, { slug: newSlug }],
+    details: { [newSlug]: { json: { post } } },
+  });
   assert.equal(output.result.status, 0, output.result.stderr);
-  const html = output.page.toString();
+  assert.deepEqual(output.page, pinnedPage);
+  const html = output.addedPage;
   assert.ok(html.includes('<title>Fixture $10 &amp; $&amp;</title>'));
   assert.ok(html.includes('<meta property="og:title" content="Fixture $10 &amp; $&amp;">'));
   assert.ok(html.includes('<meta name="description" content="Fixture $20">'));
   assert.ok(html.includes(`<link rel="canonical" href="${canonical}">`));
   assert.ok(html.includes(`<meta property="og:url" content="${canonical}">`));
   assert.ok(html.includes(`<p><a href="${canonical}">Fixture link</a></p>`));
-  assert.doesNotMatch(html, /Fallback|fixture-public-token/);
+  assert.doesNotMatch(html, /Company Ownership Lookup Tools|fixture-public-token/);
   const data = [...html.matchAll(/<script type="application\/ld\+json">(.*?)<\/script>/g)]
     .map(match => JSON.parse(match[1]));
   const article = data.find(item => item['@type'] === 'Article');
@@ -105,45 +104,43 @@ test('refreshes the listed canonical page in the artifact at its existing URL', 
   assert.equal(output.sitemap.split(`<loc>${canonical}</loc>`).length - 1, 1);
   assert.ok(output.sitemap.includes(`<loc>${canonical}</loc><lastmod>2021-02-03</lastmod>`));
   assert.ok(output.sitemap.includes(otherEntry));
+  assert.ok(output.sitemap.includes(`<loc>${pinnedUrl}</loc><lastmod>2026-12-12</lastmod>`));
   assert.doesNotMatch(output.sitemap, /fixture-public-token/);
   assert.deepEqual(output.otherPage, existingPage);
-  assert.deepEqual(output.dirs, [existingSlug, slug]);
+  assert.deepEqual(output.dirs, [existingSlug, slug, newSlug]);
 });
 
-test('skips existing pages outside artifact mode and without a public listing', (t) => {
-  for (const options of [{ artifact: '0' }, { posts: [{ slug: existingSlug }] }]) {
+test('keeps the pin across duplicate records, case variants, an omitted listing and manual runs', (t) => {
+  for (const options of [
+    { posts: [{ slug }, { slug }, { slug: slug.toUpperCase() }] },
+    { posts: [] },
+    { artifact: '0' },
+  ]) {
     const output = runPull(t, options);
     assert.equal(output.result.status, 0, output.result.stderr);
-    assert.deepEqual(output.page, fallback);
+    assert.deepEqual(output.page, pinnedPage);
     assert.deepEqual(output.otherPage, existingPage);
     assert.equal(output.sitemap, sitemap);
   }
 });
 
-for (const [reason, detail] of Object.entries({
-  'future timestamp': { json: { post: { ...post, publishedAt: '2999-01-01T00:00:00Z' } } },
-  'explicit draft status': { json: { post: { ...post, status: 'draft' } } },
-  'missing timestamp': { json: { post: { ...post, publishedAt: undefined } } },
-  'invalid timestamp': { json: { post: { ...post, publishedAt: '2021-02-30T00:00:00Z' } } },
-  'mismatching slug': { json: { post: { ...post, slug: 'other-fixture' } } },
-  'missing post': { json: {} },
-  'empty body': { json: { post: { ...post, bodyHtml: ' ' } } },
-  'malformed metadata': { json: { post: { ...post, excerpt: {} } } },
-  'bad JSON': { raw: 'invalid JSON' },
-  'unavailable detail': { status: 404 },
-  'network error': { error: `Request failed for ${token}` },
-})) {
-  test(`keeps the canonical fallback on ${reason}`, (t) => {
-    const output = runPull(t, { details: { [slug]: detail } });
-    assert.equal(output.result.status, 0, output.result.stderr);
-    assert.deepEqual(output.page, fallback);
+test('fails before fetching if the pinned page is edited or deleted', (t) => {
+  for (const guide of [Buffer.concat([pinnedPage, Buffer.from(' ')]), null]) {
+    const output = runPull(t, { guide, feed: { error: 'Unexpected request' } });
+    assert.equal(output.result.status, 1);
+    assert.match(output.result.stderr, /Pinned guide is missing or changed/);
+    assert.deepEqual(output.page, guide);
     assert.equal(output.sitemap, sitemap);
-    assert.deepEqual(output.dirs, [existingSlug, slug]);
-  });
-}
+  }
+});
+
+test('the checked-in sitemap includes the pinned guide exactly once with its live date', () => {
+  const xml = fs.readFileSync(new URL('../../sitemap.xml', import.meta.url), 'utf8');
+  assert.equal(xml.split(`<loc>${pinnedUrl}</loc>`).length - 1, 1);
+  assert.ok(xml.includes(`<loc>${pinnedUrl}</loc><lastmod>2026-12-12</lastmod>`));
+});
 
 test('still fails the artifact for a new post with unavailable detail', (t) => {
-  const newSlug = 'new-fixture';
   const output = runPull(t, {
     posts: [{ slug: newSlug }],
     details: { [newSlug]: { status: 404 } },
@@ -157,6 +154,6 @@ test('still fails the artifact on a feed network error without exposing the toke
   const output = runPull(t, { feed: { error: `Request failed for ${token}` } });
   assert.equal(output.result.status, 1);
   assert.match(output.result.stderr, /Published feed request failed/);
-  assert.deepEqual(output.page, fallback);
+  assert.deepEqual(output.page, pinnedPage);
   assert.equal(output.sitemap, sitemap);
 });
